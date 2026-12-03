@@ -1,0 +1,21 @@
+# Node / semantic-release
+node_modules/
+package.json
+package-lock.json
+npm-debug.log*
+.npm/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local env / secrets
+.env
+.env.*
+!.env.example

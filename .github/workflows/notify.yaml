@@ -1,0 +1,146 @@
+name: Notify
+
+on:
+  workflow_call:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  notify:
+    name: Publish Security Summary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Download all scan reports
+        uses: actions/download-artifact@v8
+        with:
+          path: ./reports
+          pattern: '{owasp-report-json,trivy-report-json,trivy-docker-report-json}'
+
+      - name: Build GitHub
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
+          SHA: ${{ github.sha }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          safe_count() {
+            local file="$1"
+            local fallback="$2"
+            shift 2
+
+            if [[ -f "$file" && -s "$file" ]]; then
+              jq -r "$@" "$file" 2>/dev/null || echo "$fallback"
+            else
+              echo "$fallback"
+            fi
+          }
+
+          count_owasp() {
+            local file="$1"
+            local sev="$2"
+            safe_count "$file" "N/A" --arg sev "$sev" \
+              '[.dependencies[]?.vulnerabilities[]? | select((.severity // "") | ascii_upcase == $sev)] | length'
+          }
+
+          count_trivy() {
+            local file="$1"
+            local sev="$2"
+            safe_count "$file" "N/A" --arg sev "$sev" \
+              '[.Results[]?.Vulnerabilities[]? | select((.Severity // "") | ascii_upcase == $sev)] | length'
+          }
+
+          detect_status() {
+            local file="$1"
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "missing"
+            elif ! jq empty "$file" >/dev/null 2>&1; then
+              echo "invalid"
+            else
+              echo "ok"
+            fi
+          }
+
+          format_row() {
+            local label="$1" status="$2" crit="$3" high="$4" med="$5" link="$6"
+            case "$status" in
+              ok)
+                if [[ "$crit" == "0" && "$high" == "0" && "$med" == "0" ]]; then
+                  echo "| ${label} ✅ | ${crit} | ${high} | ${med} | ${link} |"
+                else
+                  echo "| ${label} | ${crit} | ${high} | ${med} | ${link} |"
+                fi
+                ;;
+              missing|invalid)
+                echo "| ${label} ⚠️ | — | — | — | ${link} |"
+                ;;
+            esac
+          }
+
+          owasp_json="./reports/owasp-report-json/dependency-check-report.json"
+          trivy_json="./reports/trivy-report-json/trivy-report.json"
+          trivy_docker_json="./reports/trivy-docker-report-json/trivy-docker-report.json"
+
+          owasp_status=$(detect_status "$owasp_json")
+          owasp_critical=$(count_owasp "$owasp_json" "CRITICAL")
+          owasp_high=$(count_owasp "$owasp_json" "HIGH")
+          owasp_medium=$(count_owasp "$owasp_json" "MEDIUM")
+
+          trivy_status=$(detect_status "$trivy_json")
+          trivy_critical=$(count_trivy "$trivy_json" "CRITICAL")
+          trivy_high=$(count_trivy "$trivy_json" "HIGH")
+          trivy_medium=$(count_trivy "$trivy_json" "MEDIUM")
+
+          trivy_docker_status=$(detect_status "$trivy_docker_json")
+          trivy_docker_critical=$(count_trivy "$trivy_docker_json" "CRITICAL")
+          trivy_docker_high=$(count_trivy "$trivy_docker_json" "HIGH")
+          trivy_docker_medium=$(count_trivy "$trivy_docker_json" "MEDIUM")
+
+          artifacts_json=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" --paginate 2>/dev/null || echo '{"artifacts":[]}')
+
+          artifact_link() {
+            local name="$1"
+            local id
+            id=$(echo "$artifacts_json" | jq -r --arg name "$name" \
+              'first(.artifacts[]? | select(.name == $name) | .id) // empty')
+            if [[ -n "$id" ]]; then
+              echo "[Download](${RUN_URL}/artifacts/${id})"
+            else
+              echo "-"
+            fi
+          }
+
+          owasp_link=$(artifact_link "owasp-report")
+          trivy_link=$(artifact_link "trivy-report")
+          trivy_docker_link=$(artifact_link "trivy-docker-report")
+          {
+            echo "# Security Scan Report"
+            echo ""
+            echo "**Repository:** \`${REPO}\`"
+            echo "**Branch:** \`${BRANCH}\`"
+            echo "**Commit:** \`${SHA}\`"
+            echo "**Workflow:** \`${WORKFLOW}\`"
+            echo "**Run:** [Open workflow run](${RUN_URL})"
+            echo ""
+            echo "| Scan | Critical | High | Medium | Artifact |"
+            echo "|------|---------:|-----:|-------:|:--------:|"
+            format_row "OWASP Dependency-Check" "$owasp_status" "$owasp_critical" "$owasp_high" "$owasp_medium" "$owasp_link"
+            format_row "Trivy filesystem" "$trivy_status" "$trivy_critical" "$trivy_high" "$trivy_medium" "$trivy_link"
+            format_row "Trivy Docker image" "$trivy_docker_status" "$trivy_docker_critical" "$trivy_docker_high" "$trivy_docker_medium" "$trivy_docker_link"
+            echo ""
+            echo "_Legend: ✅ no findings · ⚠️ scan was skipped or report unavailable · — not applicable_"
+            echo ""
+            echo "Artifact links require GitHub login with repository access."
+          } > summary.md
+
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"

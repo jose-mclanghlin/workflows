@@ -1,0 +1,222 @@
+name: Build & Publish
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: "Service name used as the ECR repository name (e.g. catalog, promotions-sync-worker)"
+        type: string
+        required: true
+      runner:
+        description: "GitHub Actions runner label (e.g. ubuntu-24.04-arm, ubuntu-latest)"
+        type: string
+        default: "ubuntu-24.04-arm"
+      platform:
+        description: "Docker build target platform (e.g. linux/arm64, linux/amd64)"
+        type: string
+        default: "linux/arm64"
+      dockerfile-path:
+        description: "Path to the Dockerfile to build (e.g. ./Dockerfile, ./Dockerfile.arm64). Build context is always the repo root."
+        type: string
+        default: "./Dockerfile"
+      private-repositories:
+        description: "Comma-separated list of private repositories needed for the GitHub App token inside the Docker build (e.g. go-shared-lib)"
+        type: string
+        default: ""
+      role-name:
+        description: "Name of the AWS IAM role to assume via OIDC against the shared account (e.g. github-ecr-push-catalog). Set it to opt this repository into the shared account on non-main branches; leave it empty to keep every branch on the legacy account and access keys. The account comes from the AWS_ECR_ACCOUNT_ID secret - a caller cannot read secrets inside its own 'with' block, so the ARN is assembled here."
+        type: string
+        default: ""
+      availability-zone:
+        description: "AWS availability zone prefix for the shared-account ECR path (e.g. use2). Only used on non-main branches when role-name is set."
+        type: string
+        default: ""
+      namespace:
+        description: "Namespace segment for the shared-account ECR path (e.g. products, platform). Only used on non-main branches when role-name is set."
+        type: string
+        default: ""
+    outputs:
+      image-tag:
+        description: "Docker image tag (commit SHA) used during this build"
+        value: ${{ jobs.docker-build.outputs.image-tag }}
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  docker-build:
+    name: Docker Build and Image Scan
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    outputs:
+      image-tag: ${{ steps.meta.outputs.image-tag }}
+    env:
+      ECR_REGISTRY: ${{ (github.ref_name != 'main' && inputs.role-name != '') && format('{0}.dkr.ecr.{1}.amazonaws.com', secrets.AWS_ECR_ACCOUNT_ID, secrets.AWS_REGION) || format('{0}.dkr.ecr.{1}.amazonaws.com', secrets.AWS_ACCOUNT_ID, secrets.AWS_REGION) }}
+      ECR_REPOSITORY: ${{ (github.ref_name != 'main' && inputs.role-name != '') && format('{0}/{1}/{2}/{3}', inputs.availability-zone, github.ref_name, inputs.namespace, inputs.service-name) || github.ref_name == 'main' && format('prod/{0}', inputs.service-name) || format('{0}/{1}', github.ref_name, inputs.service-name) }}
+      IMAGE_TAG: ${{ github.sha }}
+      DOCKER_BUILD_SUMMARY: false
+      DOCKER_BUILD_RECORD_UPLOAD: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Expose image tag as output
+        id: meta
+        run: echo "image-tag=${{ env.IMAGE_TAG }}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Generate GitHub App token for private modules
+        id: app_token
+        if: inputs.private-repositories != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.private-repositories }}
+
+      # Always create .npmrc so Dockerfiles can use --mount=type=secret,id=npmrc
+      - name: Create .npmrc for Docker build
+        run: |
+          echo "@${{ github.repository_owner }}:registry=https://npm.pkg.github.com" > .npmrc
+          echo "//npm.pkg.github.com/:_authToken=${{ secrets.GITHUB_TOKEN }}" >> .npmrc
+
+      # Build with private module access (mounted secret for Dockerfile RUN steps)
+      - name: Docker build (private modules)
+        if: inputs.private-repositories != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile-path }}
+          platforms: ${{ inputs.platform }}
+          tags: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          outputs: type=docker,dest=/tmp/image.tar
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+          secret-files: |
+            npmrc=./.npmrc
+          secrets: |
+            github_token=${{ steps.app_token.outputs.token }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      # Build without private Go modules (npmrc still available for Node.js packages)
+      - name: Docker build (public)
+        if: inputs.private-repositories == ''
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile-path }}
+          platforms: ${{ inputs.platform }}
+          tags: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          outputs: type=docker,dest=/tmp/image.tar
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+          secret-files: |
+            npmrc=./.npmrc
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      - name: Load Docker image
+        run: docker load --input /tmp/image.tar
+
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        continue-on-error: true
+        with:
+          image-ref: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          format: json
+          output: trivy-docker-report.json
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 0
+
+      - name: Convert Trivy report to text table
+        if: always()
+        shell: bash
+        run: |
+          if [ -f trivy-docker-report.json ] && [ -s trivy-docker-report.json ]; then
+            trivy convert --format table --output trivy-docker-report.txt trivy-docker-report.json
+          fi
+
+      - name: Ensure Trivy Docker reports exist
+        if: always()
+        run: |
+          if [ ! -f trivy-docker-report.json ]; then
+            echo '{"Results":[]}' > trivy-docker-report.json
+          fi
+          if [ ! -f trivy-docker-report.txt ]; then
+            echo "Trivy Docker image scan did not produce a report." > trivy-docker-report.txt
+          fi
+
+      - name: Upload Docker Trivy report
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          retention-days: 1
+          name: trivy-docker-report
+          path: trivy-docker-report.txt
+
+      - name: Upload Docker Trivy JSON (internal, used by Notify for severity counts)
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          retention-days: 1
+          name: trivy-docker-report-json
+          path: trivy-docker-report.json
+
+      - name: Save Docker image
+        run: docker save $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -o image.tar
+
+      - name: Upload Docker image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: docker-image
+          path: image.tar
+
+  push-to-ecr:
+    name: Push to Amazon ECR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: docker-build
+    env:
+      ECR_REGISTRY: ${{ (github.ref_name != 'main' && inputs.role-name != '') && format('{0}.dkr.ecr.{1}.amazonaws.com', secrets.AWS_ECR_ACCOUNT_ID, secrets.AWS_REGION) || format('{0}.dkr.ecr.{1}.amazonaws.com', secrets.AWS_ACCOUNT_ID, secrets.AWS_REGION) }}
+      ECR_REPOSITORY: ${{ (github.ref_name != 'main' && inputs.role-name != '') && format('{0}/{1}/{2}/{3}', inputs.availability-zone, github.ref_name, inputs.namespace, inputs.service-name) || github.ref_name == 'main' && format('prod/{0}', inputs.service-name) || format('{0}/{1}', github.ref_name, inputs.service-name) }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - name: Configure AWS credentials (OIDC, shared account)
+        if: github.ref_name != 'main' && inputs.role-name != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ECR_ACCOUNT_ID }}:role/${{ inputs.role-name }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Configure AWS credentials (access keys, legacy account)
+        if: github.ref_name == 'main' || inputs.role-name == ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-image
+          path: ./docker-image
+
+      - name: Load Docker image
+        run: docker load -i ./docker-image/image.tar
+
+      - name: Push Docker image to ECR
+        run: docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG

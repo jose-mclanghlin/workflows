@@ -1,0 +1,157 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: 'Service name — must match the Helm chart folder name in the GitOps repo (e.g. catalog, promotions-sync-worker)'
+        type: string
+        required: true
+      gitops-repo:
+        description: 'GitOps repository name that holds the Helm charts (e.g. borneo)'
+        type: string
+        default: 'borneo'
+      org:
+        description: 'GitHub user or organization that owns the GitOps repository (defaults to the owner of the calling repository)'
+        type: string
+        default: ''
+      availability-zone:
+        description: 'AWS availability zone prefix for the shared-account ECR path (e.g. use2). Set it together with namespace to write shared-account image references into the GitOps repo on non-main branches. main/prod always stays on the legacy account. Must match the values passed to build.yaml.'
+        type: string
+        default: ''
+      namespace:
+        description: 'Namespace segment for the shared-account ECR path (e.g. products, platform). Set it together with availability-zone. Must match the value passed to build.yaml.'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  synchronize-with-argocd:
+    name: Synchronize with ArgoCD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout service repository
+        uses: actions/checkout@v6
+
+      - name: Determine environment and target branch
+        id: env
+        run: |
+          # ENV picks the .k8s/<env>.yaml values file; BRANCH is the GitOps branch we commit to.
+          #   main -> prod (PR against borneo main)
+          #   qa   -> qa   (direct commit to borneo qa)
+          #   else -> dev  (direct commit to borneo dev)
+          case "${{ github.ref_name }}" in
+            main) ENV=prod BRANCH=main ;;
+            qa)   ENV=qa   BRANCH=qa ;;
+            *)    ENV=dev  BRANCH=dev ;;
+          esac
+          if [[ "$ENV" != "prod" && ! -f ".k8s/$ENV.yaml" ]]; then
+            echo "::error::.k8s/$ENV.yaml not found in ${{ github.repository }} — required to deploy '${{ github.ref_name }}' to the $ENV environment."
+            exit 1
+          fi
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+          echo "gitops_branch=$BRANCH" >> $GITHUB_OUTPUT
+
+      - name: Generate GitHub App token for GitOps repo
+        id: app_token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.org || github.repository_owner }}
+          repositories: ${{ inputs.gitops-repo }}
+
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.org || github.repository_owner }}/${{ inputs.gitops-repo }}
+          ref: ${{ steps.env.outputs.gitops_branch }}
+          token: ${{ steps.app_token.outputs.token }}
+          path: gitops
+
+      - name: Install yq
+        run: |
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod +x /usr/local/bin/yq
+
+      - name: Update values.yaml in GitOps repo
+        env:
+          # Mirrors the ECR_REGISTRY/ECR_REPOSITORY expressions in build.yaml — the two must
+          # produce the same string or ArgoCD gets an image that was never pushed.
+          #   non-main + inputs set -> shared account, {az}/{branch}/{namespace}/{service}
+          #   main (prod)           -> legacy account, prod/{service}          [unchanged]
+          #   non-main, no inputs   -> legacy account, {env}/{service}         (dev or qa)
+          NEW_IMAGE: ${{ (github.ref_name != 'main' && inputs.availability-zone != '' && inputs.namespace != '') && format('{0}.dkr.ecr.{1}.amazonaws.com/{2}/{3}/{4}/{5}:{6}', secrets.AWS_ECR_ACCOUNT_ID, secrets.AWS_REGION, inputs.availability-zone, github.ref_name, inputs.namespace, inputs.service-name, github.sha) || format('{0}.dkr.ecr.{1}.amazonaws.com/{2}/{3}:{4}', secrets.AWS_ACCOUNT_ID, secrets.AWS_REGION, steps.env.outputs.environment, inputs.service-name, github.sha) }}
+        run: |
+          cp .k8s/${{ steps.env.outputs.environment }}.yaml gitops/helm/charts/${{ inputs.service-name }}/values.yaml
+          sed -i "0,/^\(\s*image:\s*\).*/s||\1${NEW_IMAGE}|" gitops/helm/charts/${{ inputs.service-name }}/values.yaml
+
+      - name: Commit and push changes to GitOps (dev/qa)
+        if: steps.env.outputs.environment == 'dev' || steps.env.outputs.environment == 'qa'
+        working-directory: gitops
+        env:
+          SERVICE: ${{ inputs.service-name }}
+          ENVIRONMENT: ${{ steps.env.outputs.environment }}
+          BRANCH: ${{ steps.env.outputs.gitops_branch }}
+          SOURCE_SHA: ${{ github.sha }}
+        # Several services can finish at the same time and all push to the same GitOps branch.
+        # A plain push then fails with "cannot lock ref" for every service but the first one,
+        # even though each service only touches its own values.yaml. Rebase onto the latest
+        # branch and retry a bounded number of times with jitter; the job timeout is a backstop.
+        run: |
+          FILE="helm/charts/$SERVICE/values.yaml"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # status (not diff) so a brand-new chart values.yaml is committed too
+          if [[ -z "$(git status --porcelain -- "$FILE")" ]]; then
+            echo "No changes in $FILE, nothing to commit."
+            exit 0
+          fi
+
+          git add -- "$FILE"
+          git commit -m "chore($SERVICE): update $ENVIRONMENT values [sha: $SOURCE_SHA]"
+
+          MAX_ATTEMPTS=5
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            if git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH"; then
+              echo "Pushed to $BRANCH on attempt $attempt."
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            if [[ "$attempt" -lt "$MAX_ATTEMPTS" ]]; then
+              wait=$((RANDOM % 10 + 5))
+              echo "::warning::Push to $BRANCH failed (attempt $attempt/$MAX_ATTEMPTS), retrying in ${wait}s."
+              sleep "$wait"
+            fi
+          done
+          echo "::error::Could not push $FILE to $BRANCH after $MAX_ATTEMPTS attempts."
+          exit 1
+
+      - name: Open pull request against main in GitOps repo (prod)
+        if: steps.env.outputs.environment == 'prod'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          path: gitops
+          token: ${{ steps.app_token.outputs.token }}
+          branch: deploy/${{ inputs.service-name }}-${{ github.sha }}
+          base: main
+          add-paths: helm/charts/${{ inputs.service-name }}/values.yaml
+          commit-message: "chore(${{ inputs.service-name }}): update prod values [sha: ${{ github.sha }}]"
+          title: "chore(${{ inputs.service-name }}): deploy to prod [${{ github.sha }}]"
+          body: |
+            Automated prod deployment PR for `${{ inputs.service-name }}`.
+
+            - Source repo: `${{ github.repository }}`
+            - Source ref: `${{ github.ref_name }}`
+            - Source SHA: `${{ github.sha }}`
+          committer: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+          author: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+          labels: |
+            enhancement
+            prod
+            automated
+          delete-branch: true

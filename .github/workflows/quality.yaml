@@ -1,0 +1,250 @@
+name: Quality
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "Programming language / stack: go | node | python"
+        type: string
+        default: "go"
+      private-repositories:
+        description: "Comma-separated list of private repositories needed for the GitHub App token (e.g. go-shared-lib)"
+        type: string
+        default: ""
+      node-version:
+        description: "Node.js version to use when language is node"
+        type: string
+        default: "20"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  run-linters:
+    name: Run Linters (${{ inputs.language }})
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      # ── Go setup ──────────────────────────────────────────────────────────
+      - name: Set up Go
+        if: inputs.language == 'go'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: "go.mod"
+
+      - name: Generate GitHub App token for private modules
+        id: app_token
+        if: inputs.private-repositories != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.private-repositories }}
+
+      - name: Configure Git for private Go modules
+        if: inputs.language == 'go' && inputs.private-repositories != ''
+        run: |
+          git config --global url."https://x-access-token:${{ steps.app_token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+
+      - name: Download Go dependencies
+        if: inputs.language == 'go'
+        env:
+          GOPRIVATE: github.com/${{ github.repository_owner }}
+          GONOSUMCHECK: github.com/${{ github.repository_owner }}
+        run: go mod download
+
+      # ── Node.js setup ─────────────────────────────────────────────────────
+      - name: Install pnpm
+        if: inputs.language == 'node' && hashFiles('**/pnpm-lock.yaml') != ''
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+
+      - name: Set up Node.js (pnpm)
+        if: inputs.language == 'node' && hashFiles('**/pnpm-lock.yaml') != ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: "pnpm"
+          cache-dependency-path: "**/pnpm-lock.yaml"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@${{ github.repository_owner }}"
+
+      - name: Set up Node.js (npm)
+        if: inputs.language == 'node' && hashFiles('**/pnpm-lock.yaml') == ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: "npm"
+          cache-dependency-path: "**/package-lock.json"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@${{ github.repository_owner }}"
+
+      - name: Install Node dependencies (pnpm)
+        if: inputs.language == 'node' && hashFiles('**/pnpm-lock.yaml') != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Node dependencies (npm)
+        if: inputs.language == 'node' && hashFiles('**/pnpm-lock.yaml') == ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm ci
+
+      # ── Python setup ──────────────────────────────────────────────────────
+      - name: Set up Python
+        if: inputs.language == 'python'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+          cache: "pip"
+
+      - name: Upgrade pip
+        if: inputs.language == 'python'
+        run: pip install --upgrade pip setuptools wheel
+
+      - name: Install Python dependencies
+        if: inputs.language == 'python'
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install flake8 black pylint
+
+      # ── Linting ───────────────────────────────────────────────────────────
+      - name: Create reports directory
+        run: mkdir -p reports
+
+      - name: Run golangci-lint
+        if: inputs.language == 'go'
+        uses: golangci/golangci-lint-action@v9.2.0
+        continue-on-error: true
+        with:
+          version: latest
+          args: --disable=errcheck --output.checkstyle.path=reports/golangci-lint.xml --output.text.path=stdout
+
+      - name: Run gofmt check
+        if: inputs.language == 'go'
+        continue-on-error: true
+        run: |
+          gofmt -l . > reports/gofmt-report.txt 2>&1 || true
+
+      - name: Run go vet
+        if: inputs.language == 'go'
+        continue-on-error: true
+        run: |
+          go vet ./... > reports/govet-report.txt 2>&1 || true
+
+      - name: Run ESLint
+        if: inputs.language == 'node'
+        continue-on-error: true
+        run: |
+          npx eslint . --format json --output-file reports/eslint-report.json || true
+          npx eslint . --format stylish > reports/eslint-report.txt 2>&1 || true
+
+      - name: Run Flake8 (Style Guide)
+        if: inputs.language == 'python'
+        continue-on-error: true
+        run: |
+          flake8 . --count --statistics --format=json > reports/flake8-report.json 2>&1 || true
+          flake8 . --count --statistics > reports/flake8-report.txt 2>&1 || true
+
+      - name: Run Black (Code Formatting Check)
+        if: inputs.language == 'python'
+        continue-on-error: true
+        run: |
+          black --check . > reports/black-report.txt 2>&1 || true
+
+      - name: Run Pylint
+        if: inputs.language == 'python'
+        continue-on-error: true
+        run: |
+          pylint --recursive=y . --output-format=json > reports/pylint-report.json 2>&1 || true
+          pylint --recursive=y . > reports/pylint-report.txt 2>&1 || true
+
+      # ── Report ────────────────────────────────────────────────────────────
+      - name: Generate linting report
+        if: always()
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "<html><body>"
+            echo "<h1>Linting Report — ${LANGUAGE}</h1>"
+            echo "<h2>Repository: ${REPO}</h2>"
+            echo "<h2>Branch: ${BRANCH}</h2>"
+            echo "<h2>Commit: ${SHA}</h2><hr>"
+            if [ "${LANGUAGE}" = "go" ]; then
+              echo "<h3>golangci-lint</h3><pre>"
+              cat reports/golangci-lint.txt 2>/dev/null || echo "No issues found"
+              echo "</pre><hr><h3>gofmt</h3><pre>"
+              cat reports/gofmt-report.txt 2>/dev/null || echo "All files formatted correctly"
+              echo "</pre><hr><h3>go vet</h3><pre>"
+              cat reports/govet-report.txt 2>/dev/null || echo "No issues found"
+              echo "</pre>"
+            elif [ "${LANGUAGE}" = "node" ]; then
+              echo "<h3>ESLint</h3><pre>"
+              cat reports/eslint-report.txt 2>/dev/null || echo "No issues found"
+              echo "</pre>"
+            else
+              echo "<h3>Flake8 Results (PEP 8 Compliance)</h3><pre>"
+              cat reports/flake8-report.txt 2>/dev/null || echo "No issues found"
+              echo "</pre><hr><h3>Black Results (Code Formatting)</h3><pre>"
+              cat reports/black-report.txt 2>/dev/null || echo "All files formatted correctly"
+              echo "</pre><hr><h3>Pylint Results (Code Analysis)</h3><pre>"
+              cat reports/pylint-report.txt 2>/dev/null || echo "No major issues found"
+              echo "</pre>"
+            fi
+            echo "</body></html>"
+          } > reports/linting-summary.html
+
+      - name: Upload linting reports
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          retention-days: 1
+          name: linting-reports
+          path: reports/
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Run unit tests
+        run: echo "Unit tests placeholder"
+
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - name: Run integration tests
+        run: echo "Integration tests placeholder"
+
+  sonarqube:
+    name: SonarQube Scan & Quality Gate
+    needs: [unit-tests, integration-tests]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v7
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: SonarQube Quality Gate
+        continue-on-error: true
+        uses: SonarSource/sonarqube-quality-gate-action@v1.1.0
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
