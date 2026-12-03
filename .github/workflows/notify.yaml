@@ -49,6 +49,8 @@ jobs:
           count_owasp() {
             local file="$1"
             local sev="$2"
+            # $sev inside the filter is a jq variable, so jq expands it, not the shell.
+            # shellcheck disable=SC2016
             safe_count "$file" "N/A" --arg sev "$sev" \
               '[.dependencies[]?.vulnerabilities[]? | select((.severity // "") | ascii_upcase == $sev)] | length'
           }
@@ -56,6 +58,7 @@ jobs:
           count_trivy() {
             local file="$1"
             local sev="$2"
+            # shellcheck disable=SC2016
             safe_count "$file" "N/A" --arg sev "$sev" \
               '[.Results[]?.Vulnerabilities[]? | select((.Severity // "") | ascii_upcase == $sev)] | length'
           }

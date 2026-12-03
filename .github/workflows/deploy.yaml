@@ -52,8 +52,8 @@ jobs:
             echo "::error::.k8s/$ENV.yaml not found in ${{ github.repository }} — required to deploy '${{ github.ref_name }}' to the $ENV environment."
             exit 1
           fi
-          echo "environment=$ENV" >> $GITHUB_OUTPUT
-          echo "gitops_branch=$BRANCH" >> $GITHUB_OUTPUT
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+          echo "gitops_branch=$BRANCH" >> "$GITHUB_OUTPUT"
 
       - name: Generate GitHub App token for GitOps repo
         id: app_token
